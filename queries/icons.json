@@ -7,7 +7,7 @@
       "caption": "name"
     },
     "GOTerm": {
-      "icon": "lucide:Tags",
+      "icon": "lucide:ListTree",
       "color": "#94a3b8",
       "caption": "name"
     },
@@ -22,7 +22,7 @@
       "caption": "uniprot_id"
     },
     "Reaction": {
-      "icon": "lucide:Combine",
+      "icon": "lucide:Zap",
       "color": "#f87171",
       "caption": "reaction_type"
     }
