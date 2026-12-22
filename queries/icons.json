@@ -1,0 +1,31 @@
+{
+  "format": "samyama.icons/1",
+  "nodes": {
+    "Complex": {
+      "icon": "lucide:Boxes",
+      "color": "#fb923c",
+      "caption": "name"
+    },
+    "GOTerm": {
+      "icon": "lucide:Tags",
+      "color": "#94a3b8",
+      "caption": "name"
+    },
+    "Pathway": {
+      "icon": "lucide:Workflow",
+      "color": "#a78bfa",
+      "caption": "name"
+    },
+    "Protein": {
+      "icon": "lucide:Dna",
+      "color": "#f472b6",
+      "caption": "uniprot_id"
+    },
+    "Reaction": {
+      "icon": "lucide:Combine",
+      "color": "#f87171",
+      "caption": "reaction_type"
+    }
+  },
+  "edges": {}
+}
