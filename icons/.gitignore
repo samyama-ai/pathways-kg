@@ -1,0 +1,2 @@
+# drafts from generate_icons.py: check with icons/build.sh --draft, review, then --write
+*.draft.*
