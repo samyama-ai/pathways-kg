@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Draft a knowledge graph's node style (<kg>.sgicons) from its snapshot, without an LLM.
+"""Draft a knowledge graph's node style (<kg>.sgicons) from its snapshot: Python only,
+no LLM, no samyama binary, no server.
 
-It loads the snapshot into a temporary samyama server, reads the labels and
-their properties, and gives each label:
+It reads the labels and their properties with scripts/sgsnap.py and gives each label:
 
   icon     a lucide name Samyama Insight can draw, from a table of concepts
            (country, drug, disease, gene, trial, ...) matched against the label;
@@ -11,39 +11,34 @@ their properties, and gives each label:
   caption  the property shown on the node: a name-like property that tells
            nodes apart, else the label's key.
 
-The result is checked by PUT /api/icons on the same server, which refuses a
-style with any invalid entry, and written as samyama.icons/1. A .sgicons file
-is that JSON; there is nothing to convert.
+The result is samyama.icons/1 JSON; a .sgicons file is that JSON, there is
+nothing to convert.
 
-    python3 queries/generate_icons.py <snapshot.sgsnap> [--out queries/<kg>.draft.sgicons]
-                                      [--existing <kg>.sgicons] [--icon-set nodeIcons.ts]
-                                      [--samyama /path/to/samyama | --url http://host:port]
+    python3 icons/generate_icons.py <snapshot.sgsnap> [--out icons/<kg>.draft.sgicons]
+                                    [--existing icons/<kg>.sgicons] [--icon-set nodeIcons.ts]
 
-It lives in the KG repo's queries/ folder, beside generate_questions.py (whose
-server helper it uses), and by default writes queries/<kg>.draft.sgicons, <kg>
-being the name of the catalog there, so the committed style is never
-overwritten. Review the draft, then rename it to <kg>.sgicons.
+By default it writes icons/<kg>.draft.sgicons, so the committed style is never
+overwritten. --existing keeps every label that file already styles and fills in
+the rest, so re-running after labels are added never moves the others. Labels
+no concept matches get the generic Tag icon and a free colour, and are listed:
+those are the ones to review by hand. Then check the draft, and promote it to
+icons/<kg>.sgicons, with:
 
---existing keeps every label that file already styles and fills in the rest, so
-re-running after labels are added never moves the others. Labels no concept
-matches get the generic Tag icon and a free colour, and are listed: those are
-the ones to review by hand. Then run queries/build.sh, which applies the style
-with `samyama snapshot-icons --from`.
+    icons/build.sh <snapshot.sgsnap> --draft icons/<kg>.draft.sgicons --write
 
-Standard library only. Needs samyama 1.20 or later, and curl on PATH.
+Standard library only.
 """
 import argparse
 import json
 import os
 import re
 import sys
-import urllib.error
-import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
 sys.dont_write_bytecode = True   # no __pycache__ in the KG repo
-sys.path.insert(0, HERE)
-from generate_questions import Server, q_ident  # noqa: E402
+sys.path.insert(0, os.path.join(ROOT, "scripts"))
+from sgsnap import Snapshot, SnapshotError  # noqa: E402
 
 FORMAT = "samyama.icons/1"
 
@@ -173,7 +168,7 @@ def concept(label):
     return None
 
 
-def captions(srv, labels):
+def captions(snap, labels):
     """The property each label is captioned with, from a sample of its nodes.
 
     In order: a name-like property (name, title, *_name ...) of at most 80
@@ -182,8 +177,7 @@ def captions(srv, labels):
     """
     out = {}
     for label in labels:
-        rows = srv.rows(f"MATCH (n:{q_ident(label)}) WITH n LIMIT {SAMPLE} RETURN properties(n) AS p")
-        sample = [r[0] for r in rows]
+        sample = [p for _, p in snap.samples.get(label, [])[:SAMPLE]]
         n = max(len(sample), 1)
         stats = {}
         for p in sorted({k for s in sample for k in s}):
@@ -252,16 +246,14 @@ def build(labels, caption_of, existing, icon_set):
     return {"format": FORMAT, "nodes": {l: nodes[l] for l in sorted(nodes)}, "edges": {}}, notes
 
 
-def check(srv, style):
-    """PUT the style on the server: it refuses any invalid entry. Returns the report."""
-    req = urllib.request.Request(srv.url + "/api/icons", data=json.dumps(style).encode(), method="PUT",
-                                 headers={"content-type": "application/json"})
-    try:
-        with urllib.request.urlopen(req, timeout=30) as r:
-            return json.load(r).get("icons") or {}
-    except urllib.error.HTTPError as e:
-        body = json.loads(e.read() or b"{}")
-        sys.exit(f"the server refused the style: {json.dumps(body, indent=2)}")
+def kg_name(snapshot):
+    """The KG's name: from the style in icons/, else the catalog in queries/, else the snapshot."""
+    for d, ext in ((HERE, ".sgicons"), (os.path.join(ROOT, "queries"), ".sgqueries")):
+        found = sorted(f[:-len(ext)] for f in os.listdir(d) if f.endswith(ext) and ".draft." not in f) \
+            if os.path.isdir(d) else []
+        if len(found) == 1:
+            return found[0]
+    return os.path.basename(snapshot).split(".")[0]
 
 
 def main():
@@ -270,12 +262,9 @@ def main():
     ap.add_argument("--out", help="default: <kg>.draft.sgicons beside this script")
     ap.add_argument("--existing", help="a .sgicons whose entries are kept")
     ap.add_argument("--icon-set", help="Insight's src/lib/nodeIcons.ts, to read its current ICON_SET")
-    ap.add_argument("--samyama", help="samyama binary (default: samyama on PATH)")
-    ap.add_argument("--url", help="use a running server that already has the snapshot loaded")
     args = ap.parse_args()
 
-    kgs = sorted(f[:-len(".sgqueries")] for f in os.listdir(HERE) if f.endswith(".sgqueries"))
-    kg = kgs[0] if len(kgs) == 1 else os.path.basename(args.snapshot).split(".")[0]
+    kg = kg_name(args.snapshot)
     out = args.out or os.path.join(HERE, f"{kg}.draft.sgicons")
     icon_set = read_icon_set(args.icon_set) if args.icon_set else ICON_SET
     existing = json.load(open(args.existing)).get("nodes", {}) if args.existing else {}
@@ -284,16 +273,12 @@ def main():
     if missing:
         print(f"note: not in the icon set, skipped: {', '.join(missing)}", file=sys.stderr)
 
-    srv = Server(args.url, args.samyama)
     try:
-        if not args.url:
-            print(f"loading {args.snapshot} ...", file=sys.stderr)
-            srv.load(args.snapshot)
-        labels = sorted(l for (l,) in srv.rows("MATCH (n) RETURN DISTINCT labels(n)[0] AS l") if l)
-        style, notes = build(labels, captions(srv, [l for l in labels if l not in existing]), existing, icon_set)
-        report = check(srv, style) if not args.url else None
-    finally:
-        srv.close()
+        snap = Snapshot(args.snapshot, sample=SAMPLE)
+    except (OSError, SnapshotError) as e:
+        sys.exit(str(e))
+    labels = sorted(snap.labels)
+    style, notes = build(labels, captions(snap, [l for l in labels if l not in existing]), existing, icon_set)
 
     with open(out, "w") as f:
         json.dump(style, f, indent=2, ensure_ascii=False)
@@ -304,11 +289,9 @@ def main():
               file=sys.stderr)
     review = [l for l, n in notes.items() if "review" in n or "same icon" in n]
     print(f"wrote {out}: {len(style['nodes'])} labels" +
-          (f", checked by the server ({report.get('styled')} styled, {len(report.get('unstyled', []))} unstyled)"
-           if report else "") +
           (f"; review: {', '.join(review)}" if review else ""), file=sys.stderr)
-    print(f"Review it, rename it to {kg}.sgicons, then run queries/build.sh, which applies it "
-          "with samyama snapshot-icons --from.", file=sys.stderr)
+    print(f"Next: icons/build.sh <snapshot> --draft {os.path.relpath(out)} checks it; add --write "
+          f"to promote it to icons/{kg}.sgicons.", file=sys.stderr)
 
 
 if __name__ == "__main__":

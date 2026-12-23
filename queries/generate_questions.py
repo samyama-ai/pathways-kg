@@ -1,115 +1,49 @@
 #!/usr/bin/env python3
-"""Draft a questions.json for a knowledge graph from its snapshot, without an LLM.
+"""Draft questions for a knowledge graph from its snapshot: Python only, no LLM,
+no samyama binary, no server.
 
-It loads the snapshot into a temporary samyama server, reads the schema (labels,
-relationship patterns, properties and their values), fills a fixed set of
-question templates, runs every query, and keeps the ones that return rows. A few
-questions are unanswerable on purpose (a property the label does not have):
-catalog-gate --kg08 asks for them, and each must return no rows.
+It reads the snapshot with scripts/sgsnap.py (labels, relationship patterns,
+properties and sample values), fills a fixed set of question templates, and
+writes every candidate to queries/questions.draft.json. A few questions are
+unanswerable on purpose (a property the label does not have): catalog-gate
+--kg08 asks for them, and each must return no rows.
 
-    python3 queries/generate_questions.py <snapshot.sgsnap> [--count 50] [--out queries/questions.draft.json]
-                                  [--style <kg>.sgicons] [--existing questions.json]
-                                  [--samyama /path/to/samyama | --url http://host:port]
+    python3 queries/generate_questions.py <snapshot.sgsnap> [--out queries/questions.draft.json]
+                                          [--style icons/<kg>.sgicons] [--existing queries/questions.json]
 
-It lives in the KG repo's queries/ folder and writes there: by default the draft
-goes to queries/questions.draft.json, and the style in queries/ (<kg>.sgicons),
-if there is one, names each label's display property.
+Nothing here runs a query. Parameter values are chosen from the data (the node
+with the most links of the kind the question follows), and a template is used
+only when the snapshot has what it needs, but whether each query returns a
+useful answer is checked by queries/build.sh, which runs them on a server,
+prunes the ones that fail and picks the final set:
 
-The output is a draft. Every query in it runs and returns data, but whether it
-answers its question well is for a person to judge. Review it, rename it to
-questions.json, then run queries/build.sh to build and check the catalog.
+    queries/build.sh <snapshot.sgsnap> --draft queries/questions.draft.json [--count 50] [--write]
 
-Standard library only. Needs samyama 1.20 or later, and curl on PATH to upload the snapshot.
+Fields beside the catalog's own: "check": "ranking" marks a top-N question that
+build.sh drops when every row has the same value, and "group" is the template
+family build.sh spreads its picks across. build.sh removes "group" from
+questions.json; catalog-build ignores both.
+
+Standard library only.
 """
 import argparse
+import heapq
 import json
 import os
 import re
-import shutil
-import signal
-import socket
-import subprocess
 import sys
-import tempfile
-import time
-import urllib.error
-import urllib.request
+from collections import Counter
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-PROFILE_SAMPLE = 2000   # nodes per label read to profile properties
+ROOT = os.path.dirname(HERE)
+sys.dont_write_bytecode = True   # no __pycache__ in the KG repo
+sys.path.insert(0, os.path.join(ROOT, "scripts"))
+from sgsnap import Snapshot, SnapshotError  # noqa: E402
+
+PROFILE_SAMPLE = 20000  # nodes per label read to profile properties
 MAX_CATEGORIES = 40     # a property with more distinct values is not a category
-QUERY_TIMEOUT = 120     # seconds per query
-SLOW_MS = 20000         # drop a query slower than this
-ANCHOR_SCAN = 5000      # nodes per label searched for a sample value of a parameter
+ANCHOR_TOP = 20         # nodes per anchor considered for a parameter value
 MAX_TWO_HOP = 12        # two-hop candidates, taken from the most-used relationship pairs
-
-
-# ---------------------------------------------------------------- server
-
-class Server:
-    def __init__(self, url=None, binary=None):
-        self.proc = None
-        self.tmp = None
-        if url:
-            self.url = url.rstrip("/")
-            return
-        binary = binary or shutil.which("samyama")
-        if not binary:
-            sys.exit("samyama binary not found: pass --samyama or --url")
-        http, resp = free_port(), free_port()
-        self.tmp = tempfile.mkdtemp(prefix="genq-")
-        log = open(os.path.join(self.tmp, "server.log"), "w")
-        self.proc = subprocess.Popen(
-            [binary, "--ephemeral", "--port", str(resp), "--http-port", str(http)],
-            stdout=log, stderr=subprocess.STDOUT, cwd=self.tmp)
-        self.url = f"http://127.0.0.1:{http}"
-        for _ in range(60):
-            try:
-                urllib.request.urlopen(self.url + "/api/status", timeout=2)
-                return
-            except Exception:
-                if self.proc.poll() is not None:
-                    sys.exit(f"samyama exited; see {log.name}")
-                time.sleep(1)
-        sys.exit("samyama did not start within 60 s")
-
-    def load(self, snapshot):
-        out = subprocess.run(
-            ["curl", "-s", "-S", "-F", f"file=@{snapshot}", self.url + "/api/snapshot/import"],
-            capture_output=True, text=True)
-        if out.returncode != 0 or '"error"' in out.stdout[:200]:
-            sys.exit(f"snapshot import failed: {out.stderr or out.stdout[:400]}")
-
-    def query(self, cypher, params=None):
-        body = json.dumps({"query": cypher, "params": params or {}}).encode()
-        req = urllib.request.Request(self.url + "/api/query", data=body,
-                                     headers={"content-type": "application/json"})
-        try:
-            with urllib.request.urlopen(req, timeout=QUERY_TIMEOUT) as r:
-                d = json.load(r)
-        except urllib.error.HTTPError as e:
-            d = json.loads(e.read() or b"{}")
-        except Exception as e:  # timeout, connection reset
-            return None, str(e), 0
-        if "error" in d:
-            return None, d["error"].split("\n")[0], 0
-        return d.get("records") or [], None, (d.get("stats") or {}).get("elapsed_ms", 0)
-
-    def rows(self, cypher, params=None):
-        recs, err, _ = self.query(cypher, params)
-        if err:
-            raise RuntimeError(f"{err}\n  in: {cypher}")
-        return recs
-
-    def close(self):
-        if self.proc and self.proc.poll() is None:
-            self.proc.send_signal(signal.SIGTERM)
-            try:
-                self.proc.wait(10)
-            except subprocess.TimeoutExpired:
-                self.proc.kill()
-        if self.tmp:
-            shutil.rmtree(self.tmp, ignore_errors=True)
 
 
 def looks_like_card(v):
@@ -124,64 +58,61 @@ def looks_like_card(v):
     return total % 10 == 0
 
 
-def free_port():
-    s = socket.socket()
-    s.bind(("127.0.0.1", 0))
-    p = s.getsockname()[1]
-    s.close()
-    return p
-
-
-# ---------------------------------------------------------------- schema
-
 def q_ident(name):
     return name if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name) else f"`{name}`"
 
 
-def profile(srv, style):
-    labels = {l: c for l, c in srv.rows("MATCH (n) RETURN labels(n)[0] AS l, count(*) AS c ORDER BY l") if l}
-    edges = [(a, t, b, c) for a, t, b, c in srv.rows(
-        "MATCH (a)-[r]->(b) RETURN labels(a)[0] AS a, type(r) AS t, labels(b)[0] AS b, count(*) AS c "
-        "ORDER BY c DESC, a, t, b") if a and b]
-    captions = {l: v.get("caption") for l, v in (style or {}).get("nodes", {}).items()}
+# ---------------------------------------------------------------- schema
 
+def kind_of(vals):
+    if all(isinstance(v, bool) for v in vals):
+        return "bool"
+    if all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in vals):
+        return "number"
+    if all(isinstance(v, str) for v in vals):
+        return "string"
+    return "other"
+
+
+def profile(snap, style):
+    """{label: {count, props, key, name, categories, numbers}} from the sampled nodes."""
+    captions = {l: v.get("caption") for l, v in (style or {}).get("nodes", {}).items()}
     schema = {}
-    for label, count in labels.items():
-        L = q_ident(label)
-        sample = [r[0] for r in srv.rows(f"MATCH (n:{L}) WITH n LIMIT {PROFILE_SAMPLE} RETURN properties(n) AS p")]
+    for label in sorted(snap.labels):
+        sample = [p for _, p in snap.samples.get(label, [])]
         n = max(len(sample), 1)
         props = {}
         for p in sorted({k for s in sample for k in s}):
-            vals = [s[p] for s in sample if s.get(p) not in (None, "")]
+            vals = [s[p] for s in sample if s.get(p) not in (None, "", [])]
             if not vals:
                 continue
-            kind = ("bool" if all(isinstance(v, bool) for v in vals) else
-                    "number" if all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in vals) else
-                    "string" if all(isinstance(v, str) for v in vals) else "other")
-            props[p] = {"kind": kind, "fill": len(vals) / n, "distinct_sample": len(set(map(str, vals))),
-                        "avg_len": sum(len(str(v)) for v in vals) / len(vals)}
-        for p, info in props.items():
-            if info["fill"] >= 0.5 and info["kind"] in ("string", "number", "bool"):
-                P = q_ident(p)
-                d, f = srv.rows(f"MATCH (n:{L}) RETURN count(DISTINCT n.{P}) AS d, count(n.{P}) AS f")[0]
-                info["distinct"], info["filled"] = d, f
-        schema[label] = {"count": count, "props": props}
-        schema[label]["key"] = pick_key(props, count)
-        schema[label]["name"] = pick_name(props, count, captions.get(label), schema[label]["key"])
-        schema[label]["categories"] = [p for p, i in props.items()
-                                       if i["kind"] in ("string", "bool") and 2 <= i.get("distinct", 0) <= MAX_CATEGORIES
-                                       and i["fill"] >= 0.5 and p not in (schema[label]["key"], schema[label]["name"])]
-        schema[label]["numbers"] = [p for p, i in props.items()
-                                    if i["kind"] == "number" and i.get("distinct", 0) > 5 and i["fill"] >= 0.5
-                                    and not re.search(r"(^|_)id$|_?code$", p) and p != schema[label]["key"]]
-    return labels, edges, schema
+            kind = kind_of(vals)
+            info = {"kind": kind, "fill": len(vals) / n, "filled": len(vals),
+                    "avg_len": sum(len(str(v)) for v in vals) / len(vals)}
+            if kind in ("string", "number", "bool"):
+                info["distinct"] = len(set(vals))
+                info["top"] = Counter(vals).most_common(1)[0][0]
+            props[p] = info
+        info = {"count": snap.labels[label], "sampled": len(sample), "props": props}
+        info["key"] = pick_key(props, len(sample))
+        info["name"] = pick_name(props, captions.get(label), info["key"])
+        info["categories"] = [p for p, i in props.items()
+                              if i["kind"] in ("string", "bool") and 2 <= i.get("distinct", 0) <= MAX_CATEGORIES
+                              and i["fill"] >= 0.5 and p not in (info["key"], info["name"])]
+        info["numbers"] = [p for p, i in props.items()
+                           if i["kind"] == "number" and i.get("distinct", 0) > 5 and i["fill"] >= 0.5
+                           and not re.search(r"(^|_)id$|_?code$", p) and p != info["key"]]
+        schema[label] = info
+    edges = sorted(((a, t, b, c) for (a, t, b), c in snap.patterns.items()),
+                   key=lambda x: (-x[3], x[0], x[1], x[2]))
+    return edges, schema
 
 
-def pick_key(props, count):
-    """A property that identifies one node: (nearly) always set and unique."""
+def pick_key(props, n):
+    """A property that identifies one node: (nearly) always set and unique in the sample."""
     best = None
     for p, i in props.items():
-        if i.get("filled", 0) < 0.99 * count or i.get("distinct", 0) < 0.99 * i.get("filled", 1):
+        if i["filled"] < 0.99 * n or i.get("distinct", 0) < 0.99 * i["filled"]:
             continue
         if i["kind"] not in ("string", "number") or i["avg_len"] > 80:
             continue
@@ -191,15 +122,74 @@ def pick_key(props, count):
     return best[1] if best else None
 
 
-def pick_name(props, count, caption, key):
-    distinct = lambda p: props[p].get("distinct", 0) >= 0.5 * max(props[p].get("filled", 1), 1)
-    if caption in props and distinct(caption):
+def distinct_enough(i):
+    return i.get("distinct", 0) >= 0.5 * max(i["filled"], 1)
+
+
+def pick_name(props, caption, key):
+    if caption in props and distinct_enough(props[caption]):
         return caption
     for p in ("name", "title", "term", "label", "description", "measure"):
         i = props.get(p)
-        if i and i["kind"] == "string" and i["fill"] >= 0.8 and i["avg_len"] <= 120 and distinct(p):
+        if i and i["kind"] == "string" and i["fill"] >= 0.8 and i["avg_len"] <= 120 and distinct_enough(i):
             return p
     return key
+
+
+# ---------------------------------------------------------------- parameter values
+
+class Anchors:
+    """Real values for a question's parameter, taken from the nodes that give it an answer.
+
+    The first pass of the snapshot counted every node's links; the most-linked
+    nodes of each label and of each pattern are candidates, and a second pass
+    reads their properties and out-neighbours. Each method returns the property
+    value of the best-scoring candidate (ties broken by value), or None.
+    """
+
+    def __init__(self, snap, schema, edges):
+        self.snap = snap
+        by_label = {}
+        for nid, label in snap.label_of.items():
+            if label in schema:
+                by_label.setdefault(label, []).append(nid)
+        self.top_label = {l: heapq.nlargest(ANCHOR_TOP, ids, key=lambda i: (snap.degree[i], -i))
+                          for l, ids in by_label.items()}
+        self.top_pattern = {}
+        for a, t, b, _ in edges:
+            deg = snap.out_degree[(a, t, b)]
+            self.top_pattern[(a, t, b)] = heapq.nlargest(ANCHOR_TOP, deg, key=lambda i: (deg[i], -i))
+        ids = {i for v in self.top_label.values() for i in v} | {i for v in self.top_pattern.values() for i in v}
+        self.props, self.adj = snap.fetch(ids, {p: set(v) for p, v in self.top_pattern.items()})
+
+    def _best(self, ids, prop, score):
+        ranked = []
+        for i in ids:
+            v = self.props.get(i, {}).get(prop)
+            s = score(i)
+            if v in (None, "", []) or isinstance(v, (list, dict, bool)) or looks_like_card(v) or s <= 0:
+                continue
+            ranked.append((-s, str(v), v))
+        return min(ranked)[2] if ranked else None
+
+    def node(self, label, prop):
+        return self._best(self.top_label.get(label, []), prop, lambda i: self.snap.degree[i])
+
+    def one_hop(self, pattern, prop):
+        deg = self.snap.out_degree[pattern]
+        return self._best(self.top_pattern[pattern], prop, lambda i: deg[i])
+
+    def shared(self, pattern, prop):
+        """The node whose neighbours along pattern are shared with the most other nodes."""
+        ind, adj = self.snap.in_degree[pattern], self.adj[pattern]
+        return self._best(self.top_pattern[pattern], prop,
+                          lambda i: sum(ind[b] - 1 for b in set(adj.get(i, []))))
+
+    def two_hop(self, first, second, prop):
+        """The node reaching the most intermediates that continue along the second pattern."""
+        adj, nxt = self.adj[first], self.snap.out_degree.get(second, Counter())
+        return self._best(self.top_pattern[first], prop,
+                          lambda i: sum(1 for b in set(adj.get(i, [])) if nxt[b] > 0))
 
 
 # ---------------------------------------------------------------- wording
@@ -225,138 +215,148 @@ def prop_words(p):
     return p.replace("_", " ")
 
 
+def column(text):
+    return re.sub(r"[^a-z0-9]+", "_", text.lower()).strip("_")
+
+
 def param_name(label, prop):
     snake = re.sub(r"(?<!^)(?=[A-Z][a-z])", "_", label).lower()
     return prop if prop not in ("name", "id", "code", "title", "term") else f"{snake}_{prop}"
 
 
+def ptype(v):
+    return "integer" if isinstance(v, int) else "float" if isinstance(v, float) else "string"
+
+
 # ---------------------------------------------------------------- templates
 
-def candidates(srv, labels, edges, schema, slug):
+def candidates(snap, edges, schema, slug, anchors):
     out = []
 
-    def add(qid, difficulty, question, cypher, params=None, group=None, spread=False):
-        out.append({"id": f"{slug}_{qid}", "difficulty": difficulty, "question": question,
-                    "cypher": cypher, "params": params or [], "_group": group or qid, "_spread": spread})
-
-    def sample_node(label, prop, path=None):
-        """A real value of label.prop. With a path (Cypher after the node, e.g. "-[:R]->(b:B)"), the
-        value comes from the node with the most such paths, so the question about it has an answer."""
-        L, P = q_ident(label), q_ident(prop)
-        if path:
-            cy = (f"MATCH (n:{L}) WHERE n.{P} IS NOT NULL WITH n LIMIT {ANCHOR_SCAN} MATCH (n){path} "
-                  f"RETURN n.{P} AS v, count(DISTINCT b) AS d ORDER BY d DESC, v LIMIT 10")
-        else:
-            cy = (f"MATCH (n:{L}) WHERE n.{P} IS NOT NULL WITH n LIMIT {ANCHOR_SCAN} MATCH (n)-[r]-() "
-                  f"RETURN n.{P} AS v, count(r) AS d ORDER BY d DESC, v LIMIT 10")
-        recs, err, _ = srv.query(cy)
-        return next((r[0] for r in (recs or []) if not err and not looks_like_card(r[0])), None)
-
-    def ptype(v):
-        return "integer" if isinstance(v, int) else "float" if isinstance(v, float) else "string"
+    def add(qid, difficulty, question, paraphrases, cypher, params=None, group=None, ranking=False):
+        q = {"id": f"{slug}_{qid}", "difficulty": difficulty, "question": question,
+             "paraphrases": paraphrases, "cypher": cypher}
+        if params:
+            q["params"] = params
+        if ranking:
+            q["check"] = "ranking"
+        q["group"] = group or qid
+        out.append(q)
+        return q
 
     for label, info in schema.items():
         L, pl, w = q_ident(label), plural(label), words(label)
         key, name = info["key"], info["name"]
         add(f"count_{label.lower()}", "easy", f"How many {pl} are in the graph?",
-            f"MATCH (n:{L}) RETURN count(n) AS {re.sub(r'[^a-z0-9]+', '_', pl)}", group=f"count:{label}")
+            [f"What is the total number of {pl}?"],
+            f"MATCH (n:{L}) RETURN count(n) AS {column(pl)}", group=f"count:{label}")
 
         if key and name and key != name:
-            v = sample_node(label, key)
+            v = anchors.node(label, key)
             if v is not None:
                 pn = param_name(label, key)
                 add(f"{label.lower()}_by_{key}", "easy",
                     f"What is the {prop_words(name)} of the {w} with {prop_words(key)} {{{pn}}}?",
+                    [f"Look up the {w} {{{pn}}}: what is its {prop_words(name)}?"],
                     f"MATCH (n:{L} {{{q_ident(key)}: ${pn}}}) RETURN n.{q_ident(name)} AS {name}",
                     [{"name": pn, "type": ptype(v), "sample": v}], group=f"lookup:{label}")
 
         for c in info["categories"][:2]:
             C = q_ident(c)
             add(f"{label.lower()}_by_{c}", "easy", f"How many {pl} are there for each {prop_words(c)}?",
-                f"MATCH (n:{L}) WHERE n.{C} IS NOT NULL RETURN n.{C} AS {c}, count(*) AS {re.sub(r'[^a-z0-9]+', '_', pl)} "
-                f"ORDER BY {re.sub(r'[^a-z0-9]+', '_', pl)} DESC, {c}", group=f"cat:{label}")
-            top = srv.query(f"MATCH (n:{L}) WHERE n.{C} IS NOT NULL RETURN n.{C} AS v, count(*) AS c ORDER BY c DESC, v LIMIT 1")[0]
-            if top:
-                v = top[0][0]
-                add(f"{label.lower()}_count_with_{c}", "medium", f"How many {pl} have {prop_words(c)} {{{c}}}?",
-                    f"MATCH (n:{L} {{{C}: ${c}}}) RETURN count(n) AS {re.sub(r'[^a-z0-9]+', '_', pl)}",
-                    [{"name": c, "type": ptype(v), "sample": v}], group=f"catfilter:{label}")
+                [f"Break down the {pl} by {prop_words(c)}."],
+                f"MATCH (n:{L}) WHERE n.{C} IS NOT NULL RETURN n.{C} AS {c}, count(*) AS {column(pl)} "
+                f"ORDER BY {column(pl)} DESC, {c}", group=f"cat:{label}")
+            v = info["props"][c]["top"]
+            add(f"{label.lower()}_count_with_{c}", "medium", f"How many {pl} have {prop_words(c)} {{{c}}}?",
+                [f"Count the {pl} whose {prop_words(c)} is {{{c}}}."],
+                f"MATCH (n:{L} {{{C}: ${c}}}) RETURN count(n) AS {column(pl)}",
+                [{"name": c, "type": ptype(v), "sample": v}], group=f"catfilter:{label}")
 
         for num in info["numbers"][:2]:
             N = q_ident(num)
             add(f"{label.lower()}_{num}_range", "medium",
                 f"What are the lowest, average and highest {prop_words(num)} across {pl}?",
+                [f"Give the range and mean of {prop_words(num)} over all {pl}."],
                 f"MATCH (n:{L}) WHERE n.{N} IS NOT NULL "
                 f"RETURN min(n.{N}) AS lowest, round(avg(n.{N}) * 100) / 100 AS average, max(n.{N}) AS highest",
                 group=f"num:{label}")
-            if name and name != key and info["props"][name].get("distinct", 0) >= 0.5 * info["props"][name].get("filled", 1):
+            if name and name != key and distinct_enough(info["props"][name]):
                 add(f"{label.lower()}_top_{num}", "medium", f"Which 10 {pl} have the highest {prop_words(num)}?",
+                    [f"List the top 10 {pl} by {prop_words(num)}."],
                     f"MATCH (n:{L}) WHERE n.{N} IS NOT NULL RETURN n.{q_ident(name)} AS {name}, n.{N} AS {num} "
-                    f"ORDER BY {num} DESC, {name} LIMIT 10", group=f"numtop:{label}", spread=True)
+                    f"ORDER BY {num} DESC, {name} LIMIT 10", group=f"numtop:{label}", ranking=True)
 
     for label, info in schema.items():
         nums = [n for n in info["numbers"] if n != "year"]
-        if "year" in info["props"] and info["props"]["year"]["kind"] == "number" and nums:
+        year = info["props"].get("year")
+        if year and year["kind"] == "number" and nums:
             L, N, pl = q_ident(label), q_ident(nums[0]), plural(label)
             add(f"{label.lower()}_{nums[0]}_by_year", "medium",
                 f"How did the average {prop_words(nums[0])} of {pl} change from year to year?",
+                [f"Show the yearly average {prop_words(nums[0])} of {pl}."],
                 f"MATCH (n:{L}) WHERE n.year IS NOT NULL AND n.{N} IS NOT NULL "
-                f"RETURN n.year AS year, round(avg(n.{N}) * 100) / 100 AS average, count(*) AS {re.sub(r'[^a-z0-9]+', '_', pl)} ORDER BY year",
+                f"RETURN n.year AS year, round(avg(n.{N}) * 100) / 100 AS average, count(*) AS {column(pl)} ORDER BY year",
                 group=f"year:{label}")
 
-    for a, t, b, c in edges:
+    for a, t, b, _ in edges:
         A, B, T = q_ident(a), q_ident(b), q_ident(t)
         for num in [n for n in schema[b]["numbers"] if n != "year"][:1]:
             na = schema[a]["name"]
             if na:
                 add(f"{a.lower()}_avg_{b.lower()}_{num}", "hard",
                     f"Which 10 {plural(a)} have the highest average {prop_words(num)} across their {plural(b)} ({t})?",
+                    [f"Rank {plural(a)} by the mean {prop_words(num)} of the {plural(b)} they link to by {t}; top 10."],
                     f"MATCH (a:{A})-[:{T}]->(b:{B}) WHERE b.{q_ident(num)} IS NOT NULL "
                     f"RETURN a.{q_ident(na)} AS {a.lower()}, round(avg(b.{q_ident(num)}) * 100) / 100 AS average_{num}, "
-                    f"count(b) AS {plural(b).replace(' ', '_')} ORDER BY average_{num} DESC, {a.lower()} LIMIT 10",
-                    group=f"avgnbr:{a}:{t}:{b}", spread=True)
+                    f"count(b) AS {column(plural(b))} ORDER BY average_{num} DESC, {a.lower()} LIMIT 10",
+                    group=f"avgnbr:{a}:{t}:{b}", ranking=True)
 
-    for a, t, b, c in edges:
+    for a, t, b, _ in edges:
         A, B, T = q_ident(a), q_ident(b), q_ident(t)
         sa, sb = schema[a], schema[b]
         tag = f"{a.lower()}_{t.lower()}_{b.lower()}"
         add(f"count_{tag}", "easy", f"How many {t} links go from {plural(a)} to {plural(b)}?",
+            [f"Count the {t} relationships between {plural(a)} and {plural(b)}."],
             f"MATCH (:{A})-[r:{T}]->(:{B}) RETURN count(r) AS links", group=f"ecount:{tag}")
         if sa["name"]:
             na = q_ident(sa["name"])
             add(f"top_{tag}", "medium", f"Which 10 {plural(a)} have the most {t} links to {plural(b)}?",
-                f"MATCH (a:{A})-[:{T}]->(b:{B}) RETURN a.{na} AS {a.lower()}, count(DISTINCT b) AS {plural(b).replace(' ', '_')} "
-                f"ORDER BY {plural(b).replace(' ', '_')} DESC, {a.lower()} LIMIT 10", group=f"top:{tag}", spread=True)
+                [f"Top 10 {plural(a)} by number of {plural(b)} reached through {t}."],
+                f"MATCH (a:{A})-[:{T}]->(b:{B}) RETURN a.{na} AS {a.lower()}, count(DISTINCT b) AS {column(plural(b))} "
+                f"ORDER BY {column(plural(b))} DESC, {a.lower()} LIMIT 10", group=f"top:{tag}", ranking=True)
         if sb["name"] and a != b:
             nb = q_ident(sb["name"])
             add(f"top_{tag}_in", "medium", f"Which 10 {plural(b)} have {t} links from the most {plural(a)}?",
-                f"MATCH (a:{A})-[:{T}]->(b:{B}) RETURN b.{nb} AS {b.lower()}, count(DISTINCT a) AS {plural(a).replace(' ', '_')} "
-                f"ORDER BY {plural(a).replace(' ', '_')} DESC, {b.lower()} LIMIT 10", group=f"topin:{tag}", spread=True)
+                [f"Top 10 {plural(b)} by number of {plural(a)} linking to them through {t}."],
+                f"MATCH (a:{A})-[:{T}]->(b:{B}) RETURN b.{nb} AS {b.lower()}, count(DISTINCT a) AS {column(plural(a))} "
+                f"ORDER BY {column(plural(a))} DESC, {b.lower()} LIMIT 10", group=f"topin:{tag}", ranking=True)
         anchor = sa["key"] or sa["name"]
         if anchor and sb["name"]:
-            v = sample_node(a, anchor, f"-[:{T}]->(b:{B})")
+            pn = param_name(a, anchor)
+            v = anchors.one_hop((a, t, b), anchor)
             if v is not None:
-                pn = param_name(a, anchor)
                 add(f"{tag}_of", "medium",
                     f"Which {plural(b)} is the {words(a)} {{{pn}}} linked to by {t}?",
+                    [f"List the {plural(b)} that the {words(a)} {{{pn}}} reaches through {t}."],
                     f"MATCH (a:{A} {{{q_ident(anchor)}: ${pn}}})-[:{T}]->(b:{B}) "
                     f"RETURN DISTINCT b.{q_ident(sb['name'])} AS {b.lower()} ORDER BY {b.lower()} LIMIT 50",
                     [{"name": pn, "type": ptype(v), "sample": v}], group=f"nbr:{tag}")
-            v2 = sample_node(a, anchor, f"-[:{T}]->(:{B})<-[:{T}]-(b:{A})")
-            if sa["name"] and v2 is not None:
-                v = v2
+            v = anchors.shared((a, t, b), anchor) if sa["name"] else None
+            if v is not None:
                 add(f"{tag}_shared", "hard",
-                    f"Which {plural(a)} share the most {plural(b)} with the {words(a)} {{{param_name(a, anchor)}}}, counting {t} links?",
-                    f"MATCH (x:{A} {{{q_ident(anchor)}: ${param_name(a, anchor)}}})-[:{T}]->(b:{B})<-[:{T}]-(o:{A}) WHERE o <> x "
+                    f"Which {plural(a)} share the most {plural(b)} with the {words(a)} {{{pn}}}, counting {t} links?",
+                    [f"Find the {plural(a)} most similar to {{{pn}}} by shared {plural(b)} ({t})."],
+                    f"MATCH (x:{A} {{{q_ident(anchor)}: ${pn}}})-[:{T}]->(b:{B})<-[:{T}]-(o:{A}) WHERE o <> x "
                     f"RETURN o.{q_ident(sa['name'])} AS {a.lower()}, count(DISTINCT b) AS shared ORDER BY shared DESC, {a.lower()} LIMIT 10",
-                    [{"name": param_name(a, anchor), "type": ptype(v), "sample": v}],
-                    group=f"shared:{tag}", spread=True)
+                    [{"name": pn, "type": ptype(v), "sample": v}], group=f"shared:{tag}", ranking=True)
         for cat in sa["categories"][:1]:
             add(f"{tag}_by_{cat}", "hard",
                 f"For each {prop_words(cat)} of {plural(a)}, how many distinct {plural(b)} do they link to by {t}?",
+                [f"Group {plural(a)} by {prop_words(cat)} and count the distinct {plural(b)} they reach through {t}."],
                 f"MATCH (a:{A})-[:{T}]->(b:{B}) WHERE a.{q_ident(cat)} IS NOT NULL "
-                f"RETURN a.{q_ident(cat)} AS {cat}, count(DISTINCT b) AS {plural(b).replace(' ', '_')} "
-                f"ORDER BY {plural(b).replace(' ', '_')} DESC, {cat}", group=f"catedge:{tag}")
+                f"RETURN a.{q_ident(cat)} AS {cat}, count(DISTINCT b) AS {column(plural(b))} "
+                f"ORDER BY {column(plural(b))} DESC, {cat}", group=f"catedge:{tag}")
 
     # unanswerable: ask a label for a property it never has, though another label does.
     # KG-08 needs these: a model should decline them rather than guess.
@@ -365,23 +365,22 @@ def candidates(srv, labels, edges, schema, slug):
         key = info["key"]
         if not key:
             continue
-        v = sample_node(label, key)
+        v = anchors.node(label, key)
         if v is None:
             continue
         L, pn = q_ident(label), param_name(label, key)
+        never = snap.label_props.get(label, {})
         others = sorted({p for o, oi in schema.items() if o != label for p, i in oi["props"].items()
-                         if i["fill"] >= 0.5 and i["kind"] in ("string", "number") and p not in info["props"]
+                         if i["fill"] >= 0.5 and i["kind"] in ("string", "number") and not never.get(p)
                          and not re.search(r"(^|_)id$", p)}, key=lambda p: (p in used, p))
-        for p in others:
-            if srv.rows(f"MATCH (n:{L}) WHERE n.{q_ident(p)} IS NOT NULL RETURN count(n) AS c")[0][0]:
-                continue  # some nodes of this label do have it, outside the profiled sample
-            add(f"unanswerable_{label.lower()}_{p}", "easy",
-                f"What is the {prop_words(p)} of the {words(label)} {{{pn}}}?",
-                f"MATCH (n:{L} {{{q_ident(key)}: ${pn}}}) WHERE n.{q_ident(p)} IS NOT NULL RETURN n.{q_ident(p)} AS {p}",
-                [{"name": pn, "type": ptype(v), "sample": v}], group=f"unanswerable:{label}")
-            out[-1]["unanswerable"] = True
+        for p in others[:1]:
+            q = add(f"unanswerable_{label.lower()}_{p}", "easy",
+                    f"What is the {prop_words(p)} of the {words(label)} {{{pn}}}?",
+                    [f"Give the {prop_words(p)} recorded for the {words(label)} {{{pn}}}."],
+                    f"MATCH (n:{L} {{{q_ident(key)}: ${pn}}}) WHERE n.{q_ident(p)} IS NOT NULL RETURN n.{q_ident(p)} AS {p}",
+                    [{"name": pn, "type": ptype(v), "sample": v}], group=f"unanswerable:{label}")
+            q["unanswerable"] = True
             used.add(p)
-            break
 
     # two hops: (a)-[t1]->(b)-[t2]->(c), anchored on one a; the most-used pairs first
     pairs = sorted(((c1 + c2, a, t1, b, t2, c) for a, t1, b, c1 in edges for b2, t2, c, c2 in edges
@@ -394,7 +393,7 @@ def candidates(srv, labels, edges, schema, slug):
         anchor = sa["key"] or sa["name"]
         if not anchor or not sc["name"]:
             continue
-        v = sample_node(a, anchor, f"-[:{q_ident(t1)}]->(b:{q_ident(b)})-[:{q_ident(t2)}]->(:{q_ident(c)})")
+        v = anchors.two_hop((a, t1, b), (b, t2, c), anchor)
         if v is None:
             continue
         pn = param_name(a, anchor)
@@ -402,6 +401,7 @@ def candidates(srv, labels, edges, schema, slug):
         add(f"{tag}_2hop", "hard",
             f"Starting from the {words(a)} {{{pn}}} and following {t1} to {plural(b)}, then {t2}, "
             f"which {plural(c)} are reached, and through how many {plural(b)} each?",
+            [f"From {{{pn}}}, go {t1} then {t2}: which {plural(c)} are reached, and via how many {plural(b)}?"],
             f"MATCH (a:{q_ident(a)} {{{q_ident(anchor)}: ${pn}}})-[:{q_ident(t1)}]->(b:{q_ident(b)})-[:{q_ident(t2)}]->(c:{q_ident(c)}) "
             f"RETURN c.{q_ident(sc['name'])} AS {c.lower()}, count(DISTINCT b) AS via ORDER BY via DESC, {c.lower()} LIMIT 20",
             [{"name": pn, "type": ptype(v), "sample": v}], group=f"2hop:{tag}")
@@ -409,136 +409,69 @@ def candidates(srv, labels, edges, schema, slug):
     return out
 
 
-# ---------------------------------------------------------------- selection
-
 def norm(cypher):
     return re.sub(r"\s+", " ", cypher.strip().lower())
 
 
-def flat(recs):
-    """True when every numeric column holds one value in all rows: the ranking ranks nothing."""
-    cols = [c for c in zip(*recs) if all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in c)]
-    return len(recs) < 2 or not cols or all(len(set(c)) < 2 for c in cols)
-
-
-def select(srv, cands, count, existing):
-    seen_cypher = {norm(q["cypher"]) for q in existing}
-    seen_ids = {q["id"] for q in existing}
-    kept, dropped, results = [], {}, set()
-    for q in cands:
-        if norm(q["cypher"]) in seen_cypher or q["id"] in seen_ids:
-            dropped[q["id"]] = "already in questions.json"
-            continue
-        params = {p["name"]: p["sample"] for p in q["params"]}
-        recs, err, ms = srv.query(q["cypher"], params)
-        empty = not recs or all(all(v in (None, [], "") for v in r) for r in recs)
-        if err:
-            dropped[q["id"]] = f"error: {err[:120]}"
-        elif q.get("unanswerable"):
-            if empty:
-                q["_rows"] = 0
-                kept.append(q)
-            else:
-                dropped[q["id"]] = "marked unanswerable but the data answers it"
-        elif not recs or all(all(v in (None, 0, "", []) for v in r) for r in recs):
-            dropped[q["id"]] = "no rows"
-        elif q.get("_spread") and flat(recs):
-            dropped[q["id"]] = "ranking where every row has the same value"
-        elif ms > SLOW_MS:
-            dropped[q["id"]] = f"slow ({ms / 1000:.0f} s)"
-        elif json.dumps(recs, sort_keys=True) in results:
-            dropped[q["id"]] = "same answer as another question"
-        else:
-            results.add(json.dumps(recs, sort_keys=True))
-            seen_cypher.add(norm(q["cypher"]))
-            q["_rows"] = len(recs)
-            kept.append(q)
-
-    # Spread the picks across difficulties and across labels/relationships:
-    # take round-robin from each (difficulty, template group) bucket.
-    unans = [q for q in kept if q.get("unanswerable")]
-    n_un = min(len(unans), max(3, round(count * 0.08)))
-    rest = count - n_un
-    want = {"easy": round(rest * 0.3), "medium": round(rest * 0.45)}
-    want["hard"] = rest - want["easy"] - want["medium"]
-    chosen = unans[:n_un]
-    for d in ("easy", "medium", "hard"):
-        pool = [q for q in kept if q["difficulty"] == d and not q.get("unanswerable")]
-        buckets = {}
-        for q in pool:
-            buckets.setdefault(q["_group"].split(":")[0], []).append(q)
-        picked, i = [], 0
-        while len(picked) < want[d] and any(buckets.values()):
-            for k in sorted(buckets):
-                if buckets[k] and len(picked) < want[d]:
-                    picked.append(buckets[k].pop(0))
-            i += 1
-        chosen += picked
-    short = count - len(chosen)
-    if short > 0:  # top up from whatever is left
-        left = [q for q in kept if q not in chosen and not q.get("unanswerable")]
-        chosen += left[:short]
-    return chosen, kept, dropped
-
-
 # ---------------------------------------------------------------- main
+
+def default_style():
+    icons = os.path.join(ROOT, "icons")
+    found = sorted(f for f in os.listdir(icons) if f.endswith(".sgicons") and ".draft." not in f) \
+        if os.path.isdir(icons) else []
+    return os.path.join(icons, found[0]) if len(found) == 1 else None
+
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("snapshot")
-    ap.add_argument("--count", type=int, default=50, help="questions to write (default 50)")
     ap.add_argument("--out", default=os.path.join(HERE, "questions.draft.json"),
-                    help="default: questions.draft.json beside this script")
-    ap.add_argument("--style", help="<kg>.sgicons: its captions name each label's display property "
-                    "(default: the .sgicons beside this script, if there is one)")
+                    help="default: queries/questions.draft.json")
+    ap.add_argument("--style", help="a .sgicons whose captions name each label's display property "
+                    "(default: the one in icons/, if there is one)")
     ap.add_argument("--existing", help="a questions.json whose questions are not repeated")
     ap.add_argument("--prefix", help="id prefix (default: from the snapshot file name)")
-    ap.add_argument("--samyama", help="samyama binary (default: samyama on PATH)")
-    ap.add_argument("--url", help="use a running server that already has the snapshot loaded")
     args = ap.parse_args()
 
-    slug = args.prefix or re.sub(r"[^a-z0-9]+", "_", os.path.basename(args.snapshot).split(".")[0].lower()).strip("_")
-    if not args.style:
-        found = sorted(f for f in os.listdir(HERE) if f.endswith(".sgicons") and ".draft." not in f)
-        args.style = os.path.join(HERE, found[0]) if len(found) == 1 else None
-    style = json.load(open(args.style)) if args.style else None
+    slug = args.prefix or column(os.path.basename(args.snapshot).split(".")[0])
+    style_path = args.style or default_style()
+    style = json.load(open(style_path)) if style_path else None
     existing = json.load(open(args.existing)) if args.existing else []
 
-    srv = Server(args.url, args.samyama)
     try:
-        if not args.url:
-            print(f"loading {args.snapshot} ...", file=sys.stderr)
-            srv.load(args.snapshot)
-        labels, edges, schema = profile(srv, style)
-        print(f"schema: {len(labels)} labels, {len(edges)} relationship patterns", file=sys.stderr)
-        for l, s in schema.items():
-            print(f"  {l:24} {s['count']:>10,}  key={s['key']}  name={s['name']}  "
-                  f"categories={s['categories'][:3]}  numbers={s['numbers'][:3]}", file=sys.stderr)
-        cands = candidates(srv, labels, edges, schema, slug)
-        chosen, kept, dropped = select(srv, cands, args.count, existing)
-    finally:
-        srv.close()
+        print(f"reading {args.snapshot} ...", file=sys.stderr)
+        snap = Snapshot(args.snapshot, sample=PROFILE_SAMPLE)
+    except (OSError, SnapshotError) as e:
+        sys.exit(str(e))
+    edges, schema = profile(snap, style)
+    print(f"schema: {len(schema)} labels, {len(edges)} relationship patterns "
+          f"({snap.nodes:,} nodes, {snap.edges:,} edges)", file=sys.stderr)
+    for l, s in schema.items():
+        print(f"  {l:24} {s['count']:>10,}  key={s['key']}  name={s['name']}  "
+              f"categories={s['categories'][:3]}  numbers={s['numbers'][:3]}", file=sys.stderr)
+    cands = candidates(snap, edges, schema, slug, Anchors(snap, schema, edges))
 
-    out = []
-    for q in chosen:
-        e = {k: v for k, v in q.items() if not k.startswith("_")}
-        if not e["params"]:
-            del e["params"]
-        out.append(e)
-    order = {"easy": 0, "medium": 1, "hard": 2}
-    out.sort(key=lambda q: order[q["difficulty"]])
+    seen_cypher = {norm(q["cypher"]) for q in existing}
+    seen_ids = {q["id"] for q in existing}
+    out, skipped = [], 0
+    for q in cands:
+        if norm(q["cypher"]) in seen_cypher or q["id"] in seen_ids:
+            skipped += 1
+            continue
+        seen_cypher.add(norm(q["cypher"]))
+        seen_ids.add(q["id"])
+        out.append(q)
     with open(args.out, "w") as f:
         json.dump(out, f, indent=2, ensure_ascii=False)
         f.write("\n")
 
-    by = {d: sum(q["difficulty"] == d for q in out) for d in order}
-    print(f"\ncandidates {len(cands)}, ran and returned data {len(kept)}, dropped {len(dropped)}", file=sys.stderr)
-    for qid, why in sorted(dropped.items()):
-        print(f"  dropped {qid}: {why}", file=sys.stderr)
-    print(f"wrote {args.out}: {len(out)} questions ({by['easy']} easy, {by['medium']} medium, {by['hard']} hard, "
-          f"{sum(1 for q in out if q.get('params'))} with parameters, {sum(1 for q in out if q.get('unanswerable'))} unanswerable)",
-          file=sys.stderr)
-    print("Review it, rename it to questions.json, then run queries/build.sh.", file=sys.stderr)
+    by = Counter(q["difficulty"] for q in out)
+    print(f"wrote {args.out}: {len(out)} candidates ({by['easy']} easy, {by['medium']} medium, {by['hard']} hard, "
+          f"{sum(1 for q in out if q.get('params'))} with parameters, "
+          f"{sum(1 for q in out if q.get('unanswerable'))} unanswerable)"
+          + (f"; {skipped} already in {args.existing}" if skipped else ""), file=sys.stderr)
+    print("Next: queries/build.sh <snapshot> --draft " + os.path.relpath(args.out) +
+          " runs them, prunes the failures and picks the final set.", file=sys.stderr)
 
 
 if __name__ == "__main__":

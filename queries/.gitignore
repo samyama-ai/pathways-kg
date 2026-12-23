@@ -1,2 +1,4 @@
-# drafts from generate_questions.py and generate_icons.py: review, then rename
+# drafts from generate_questions.py: run queries/build.sh --draft, review, then --write
 *.draft.*
+# written by queries/build.sh on every run
+validation_report.json
