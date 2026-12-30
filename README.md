@@ -77,6 +77,27 @@ aws s3 cp demo/pathways.gif s3://samyama-data/demos/pathways.gif
 
 ## Schema
 
+<!-- schema:begin -->
+<!-- samyama schema pathways.sgsnap | Samyama Graph v1.20.0 | sha256 e4511f58513727590dff7119ac1317647326b33ea56fb84b0671e1031c92d7f3 | 2026-12-23 -->
+```mermaid
+graph LR
+    Complex["Complex<br/>15963"]
+    GOTerm["GOTerm<br/>51897"]
+    Pathway["Pathway<br/>2848"]
+    Protein["Protein<br/>37990"]
+    Reaction["Reaction<br/>9988"]
+    GOTerm -->|"IS_A (58799)"| GOTerm
+    GOTerm -->|"PART_OF (7122)"| GOTerm
+    GOTerm -->|"REGULATES (2986)"| GOTerm
+    Pathway -->|"CHILD_OF (2864)"| Pathway
+    Protein -->|"ANNOTATED_WITH (265492)"| GOTerm
+    Protein -->|"CATALYZES (121365)"| Reaction
+    Protein -->|"COMPONENT_OF (8186)"| Complex
+    Protein -->|"INTERACTS_WITH (227818)"| Protein
+    Protein -->|"PARTICIPATES_IN (140153)"| Pathway
+```
+<!-- schema:end -->
+
 **5 node labels** -- Protein (37,990), GOTerm (51,897), Complex (15,963), Reaction (9,988), Pathway (2,848)
 
 **9 edge types** -- ANNOTATED_WITH (265K), INTERACTS_WITH (228K), PARTICIPATES_IN (140K), CATALYZES (121K), IS_A (59K), COMPONENT_OF (8K), PART_OF (7K), REGULATES (3K), CHILD_OF (3K)
